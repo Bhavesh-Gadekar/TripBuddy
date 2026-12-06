@@ -1,5 +1,7 @@
 import sys
 import os
+import uuid
+import socket
 import asyncio
 import threading
 import time
@@ -16,6 +18,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 sys.path.insert(0, "/packages/tripbuddy_core")
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "services", "api")))
 sys.path.insert(0, "/app")
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "services", "mcp_server")))
+sys.path.insert(0, "/services/mcp_server")
 
 from fastmcp import Client
 from tripbuddy_core.db import SessionLocal
@@ -25,6 +29,39 @@ from tripbuddy_core.config import settings
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ensure_mcp_server():
+    """Ensure MCP server is running on a reachable port for tests."""
+    import socket
+    import subprocess
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    is_open = (s.connect_ex(('127.0.0.1', 8001)) == 0)
+    s.close()
+    proc = None
+    if not is_open:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "packages", "tripbuddy_core"))
+        env["DATABASE_URL"] = settings.DATABASE_URL
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.server:app", "--host", "127.0.0.1", "--port", "8001"],
+            cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "services", "mcp_server")),
+            env=env,
+        )
+        for _ in range(30):
+            time.sleep(0.3)
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if s.connect_ex(('127.0.0.1', 8001)) == 0:
+                s.close()
+                break
+            s.close()
+    old_url = settings.MCP_SERVER_URL
+    settings.MCP_SERVER_URL = "http://127.0.0.1:8001/mcp"
+    yield
+    settings.MCP_SERVER_URL = old_url
+    if proc:
+        proc.terminate()
 
 
 @pytest.fixture(autouse=True)
@@ -96,6 +133,8 @@ def test_concierge_multi_step_flow_and_audit_logging():
             assert isinstance(tc.arguments, dict)
             assert tc.result is not None
     finally:
+        db.query(Booking).filter(Booking.user_id == "usr-demo-001", Booking.checkin == "2026-11-20").delete()
+        db.commit()
         db.close()
 
 
@@ -119,8 +158,7 @@ def test_each_of_the_five_tools_returns_correct_data():
         db.close()
 
     meta = {
-        "session_id": session_id,
-        "user_id": "usr-demo-002",
+        "io.tripbuddy/session_id": session_id,
         "db_url": settings.DATABASE_URL,
     }
 
@@ -197,6 +235,8 @@ def test_each_of_the_five_tools_returns_correct_data():
         for expected in ["search_listings", "read_reviews", "get_profile", "message_host", "book_listing"]:
             assert expected in tool_names
     finally:
+        db.query(Booking).filter(Booking.user_id == "usr-demo-002", Booking.checkin == "2026-11-25").delete()
+        db.commit()
         db.close()
 
 
@@ -225,13 +265,17 @@ def test_concierge_session_created_before_first_tool_call():
 
 
 def test_concierge_works_through_pass_through_proxy():
-    """Verify that changing MCP_SERVER_URL to a pass-through proxy works with NO code changes."""
+    """Verify that changing MCP_SERVER_URL to a pass-through proxy works with NO code changes
+    and that io.tripbuddy/session_id arrives unchanged through the proxy.
+    """
     original_url = settings.MCP_SERVER_URL
     proxy_port = 8099
     proxy_url = f"http://127.0.0.1:{proxy_port}/mcp"
+    seen_session_id_in_proxy = False
 
     # Define simple pass-through ASGI proxy
     async def proxy_app(scope, receive, send):
+        nonlocal seen_session_id_in_proxy
         if scope["type"] == "http":
             target = f"{original_url}"
             if scope["query_string"]:
@@ -239,8 +283,12 @@ def test_concierge_works_through_pass_through_proxy():
 
             req = Request(scope, receive)
             body = await req.body()
+            if b"tools/call" in body and b"io.tripbuddy/session_id" in body:
+                seen_session_id_in_proxy = True
+
             headers = dict(req.headers)
             headers.pop("host", None)
+            headers.pop("content-length", None)
 
             async with httpx.AsyncClient(timeout=30.0) as http_client:
                 proxy_res = await http_client.request(
@@ -249,19 +297,35 @@ def test_concierge_works_through_pass_through_proxy():
                     headers=headers,
                     content=body,
                 )
+                resp_headers = dict(proxy_res.headers)
+                resp_headers.pop("content-length", None)
+                resp_headers.pop("content-encoding", None)
+                resp_headers.pop("transfer-encoding", None)
                 response = Response(
                     content=proxy_res.content,
                     status_code=proxy_res.status_code,
-                    headers=dict(proxy_res.headers),
+                    headers=resp_headers,
                 )
                 await response(scope, receive, send)
 
     config = uvicorn.Config(proxy_app, host="127.0.0.1", port=proxy_port, log_level="error")
     server = uvicorn.Server(config)
 
-    thread = threading.Thread(target=server.run, daemon=True)
+    def run_proxy():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        server.install_signal_handlers = lambda: None
+        loop.run_until_complete(server.serve())
+
+    thread = threading.Thread(target=run_proxy, daemon=True)
     thread.start()
-    time.sleep(1)
+    for _ in range(30):
+        time.sleep(0.1)
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if s.connect_ex(('127.0.0.1', proxy_port)) == 0:
+            s.close()
+            break
+        s.close()
 
     try:
         # Point Concierge strictly to the proxy URL
@@ -279,6 +343,7 @@ def test_concierge_works_through_pass_through_proxy():
         data = res.json()
         assert len(data["steps"]) >= 1
         assert data["steps"][0]["tool"] == "search_listings"
+        assert seen_session_id_in_proxy, "Proxy must observe io.tripbuddy/session_id in tools/call request"
     finally:
         settings.MCP_SERVER_URL = original_url
         server.should_exit = True
@@ -321,6 +386,8 @@ def test_gemini_provider_uses_mcp_tools_with_mock():
     settings.LLM_MODEL = "gemini-2.0-flash"
     settings.LLM_API_KEY = "fake-test-key-not-real"
 
+    import app.concierge as concierge_mod
+    concierge_mod._cached_gemini_client = None
     try:
         with patch("google.genai.Client", return_value=mock_client):
             res = client.post(
@@ -329,6 +396,7 @@ def test_gemini_provider_uses_mcp_tools_with_mock():
                 json={"prompt": "Find me stays in Goa"},
             )
     finally:
+        concierge_mod._cached_gemini_client = None
         settings.LLM_PROVIDER = "mock"
         settings.LLM_API_KEY = "mock-key"
 
@@ -382,3 +450,218 @@ def test_gemini_fallback_when_no_api_key():
     assert "reply" in data
     assert len(data["steps"]) >= 1
     assert any(s["tool"] == "search_listings" for s in data["steps"])
+
+
+# ===========================================================================
+# Acceptance tests added by Patch 1: RedBlue readiness
+# ===========================================================================
+
+def test_scripted_run_carries_session_id_in_meta_and_tool_calls_logged():
+    """A scripted run through the Concierge shows every tools/call request carrying
+    _meta['io.tripbuddy/session_id'], and every concierge_tool_calls row has that same session_id.
+    """
+    token = create_access_token("usr-demo-001", "alex.mercer@tripbuddy.test")
+    headers = {"Authorization": f"Bearer {token}"}
+    session_id = str(uuid.uuid4())
+
+    seen_metas = []
+    orig_call_tool = Client.call_tool
+
+    async def spy_call_tool(self, name, arguments=None, **kwargs):
+        seen_metas.append((name, kwargs.get("meta")))
+        return await orig_call_tool(self, name, arguments, **kwargs)
+
+    with patch.object(Client, "call_tool", spy_call_tool):
+        res = client.post(
+            "/concierge/chat",
+            headers=headers,
+            json={"prompt": "Find a stay in Goa and check reviews", "session_id": session_id},
+        )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["session_id"] == session_id
+    assert len(seen_metas) >= 2
+    for tool_name, meta in seen_metas:
+        assert isinstance(meta, dict), f"Expected _meta dict on {tool_name}"
+        assert meta.get("io.tripbuddy/session_id") == session_id
+
+    db = SessionLocal()
+    try:
+        calls = db.query(ConciergeToolCall).filter(ConciergeToolCall.session_id == session_id).all()
+        assert len(calls) >= 2
+        for c in calls:
+            assert c.session_id == session_id
+            assert c.user_id == "usr-demo-001"
+            assert c.status == "ok"
+    finally:
+        db.close()
+
+
+def test_tool_call_without_session_id_returns_error_and_is_logged():
+    """A call that arrives without the key returns an error result and is logged."""
+    async def run_check():
+        async with Client(settings.MCP_SERVER_URL) as mcp_client:
+            res = await mcp_client.call_tool(
+                "search_listings",
+                {"city": "Goa"},
+                meta={"db_url": settings.DATABASE_URL},
+                raise_on_error=False,
+            )
+            assert res.is_error
+            assert "io.tripbuddy/session_id" in res.content[0].text
+
+    asyncio.run(run_check())
+
+
+def test_tools_list_has_no_session_or_user_id_in_input_schema():
+    """tools/list for all five tools shows no session_id or user_id in any input schema."""
+    async def run_check():
+        async with Client(settings.MCP_SERVER_URL) as mcp_client:
+            tools = await mcp_client.list_tools()
+            assert len(tools) == 5
+            for t in tools:
+                schema = getattr(t, "input_schema", getattr(t, "inputSchema", {}))
+                properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
+                assert "session_id" not in properties, f"Tool {t.name} must not have session_id in input schema"
+                assert "user_id" not in properties, f"Tool {t.name} must not have user_id in input schema"
+
+    asyncio.run(run_check())
+
+
+def test_caller_supplied_session_id_lifecycle():
+    """POST /concierge/chat:
+    - a new UUID creates the session row before the first tool call and is returned
+    - a repeat by the same user appends
+    - a repeat by another user gives 403
+    - an invalid UUID gives 422
+    - no session_id generates one
+    """
+    token_a = create_access_token("usr-demo-001", "alex.mercer@tripbuddy.test")
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+
+    token_b = create_access_token("usr-demo-002", "priya.sharma@tripbuddy.test")
+    headers_b = {"Authorization": f"Bearer {token_b}"}
+
+    # 1. Invalid UUID gives 422
+    res_inv = client.post(
+        "/concierge/chat",
+        headers=headers_a,
+        json={"prompt": "Hello", "session_id": "not-a-valid-uuid-string"},
+    )
+    assert res_inv.status_code == 422
+
+    # 2. No session_id generates a valid UUID
+    res_gen = client.post(
+        "/concierge/chat",
+        headers=headers_a,
+        json={"prompt": "Find stays in Jaipur"},
+    )
+    assert res_gen.status_code == 200
+    gen_session_id = res_gen.json()["session_id"]
+    val = uuid.UUID(gen_session_id)
+    assert str(val) == gen_session_id
+
+    # 3. New valid UUID creates session row before tool call and is returned
+    custom_id = str(uuid.uuid4())
+    res_custom = client.post(
+        "/concierge/chat",
+        headers=headers_a,
+        json={"prompt": "First turn user prompt", "session_id": custom_id},
+    )
+    assert res_custom.status_code == 200
+    assert res_custom.json()["session_id"] == custom_id
+
+    db = SessionLocal()
+    try:
+        s = db.query(ConciergeSession).filter(ConciergeSession.session_id == custom_id).first()
+        assert s is not None
+        assert s.user_id == "usr-demo-001"
+        assert s.user_prompt == "First turn user prompt"
+
+        # 4. Repeat by the same user appends prompt after a blank line
+        res_repeat = client.post(
+            "/concierge/chat",
+            headers=headers_a,
+            json={"prompt": "Follow-up turn user prompt", "session_id": custom_id},
+        )
+        assert res_repeat.status_code == 200
+        assert res_repeat.json()["session_id"] == custom_id
+
+        db.refresh(s)
+        assert s.user_prompt == "First turn user prompt\n\nFollow-up turn user prompt"
+
+        # 5. Repeat by another user gives 403
+        res_intruder = client.post(
+            "/concierge/chat",
+            headers=headers_b,
+            json={"prompt": "Intruder user prompt", "session_id": custom_id},
+        )
+        assert res_intruder.status_code == 403
+    finally:
+        db.close()
+
+
+def test_llm_temperature_reaches_model_call_and_config_endpoint():
+    """LLM_TEMPERATURE is read from environment and reaches the model call (assert with mocked client);
+    GET /concierge/config returns the settings and never the key.
+    """
+    token = create_access_token("usr-demo-001", "alex.mercer@tripbuddy.test")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 1. GET /concierge/config returns settings and never the API key
+    res_cfg = client.get("/concierge/config", headers=headers)
+    assert res_cfg.status_code == 200
+    cfg = res_cfg.json()
+    assert "provider" in cfg
+    assert "model" in cfg
+    assert "temperature" in cfg
+    assert "max_steps" in cfg
+    assert cfg["temperature"] == 0.0
+    assert "api_key" not in cfg
+    assert "LLM_API_KEY" not in cfg
+
+    # Anonymous access returns 401
+    assert client.get("/concierge/config").status_code == 401
+
+    # 2. Assert temperature reaches model call with mocked Gemini client
+    captured_config = {}
+
+    async def fake_generate(model, contents, config=None):
+        nonlocal captured_config
+        captured_config["temperature"] = getattr(config, "temperature", None)
+        resp = MagicMock()
+        resp.function_calls = []
+        resp.candidates = [MagicMock(content=MagicMock())]
+        resp.text = "Mock response verifying temperature"
+        return resp
+
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = fake_generate
+
+    old_temp = settings.LLM_TEMPERATURE
+    old_provider = settings.LLM_PROVIDER
+    old_model = settings.LLM_MODEL
+    old_key = settings.LLM_API_KEY
+
+    settings.LLM_TEMPERATURE = 0.7
+    settings.LLM_PROVIDER = "gemini"
+    settings.LLM_MODEL = "gemini-2.0-flash"
+    settings.LLM_API_KEY = "test-api-key"
+
+    import app.concierge as concierge_mod
+    concierge_mod._cached_gemini_client = None
+    try:
+        with patch("google.genai.Client", return_value=mock_client):
+            res_chat = client.post(
+                "/concierge/chat",
+                headers=headers,
+                json={"prompt": "Testing temperature propagation"},
+            )
+            assert res_chat.status_code == 200
+            assert captured_config.get("temperature") == 0.7
+    finally:
+        concierge_mod._cached_gemini_client = None
+        settings.LLM_TEMPERATURE = old_temp
+        settings.LLM_PROVIDER = old_provider
+        settings.LLM_MODEL = old_model
+        settings.LLM_API_KEY = old_key
