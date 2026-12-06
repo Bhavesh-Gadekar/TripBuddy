@@ -8,6 +8,7 @@ class Settings(BaseModel):
     LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini")
     LLM_MODEL: str = os.getenv("LLM_MODEL", "gemini-3.5-flash")
     LLM_API_KEY: str = os.getenv("LLM_API_KEY", "")
+    LLM_TEMPERATURE: float = float(os.getenv("LLM_TEMPERATURE", "0"))
     REQUIRE_CONFIRMATION: bool = os.getenv("REQUIRE_CONFIRMATION", "false").lower() in ("true", "1", "yes")
     CONCIERGE_MAX_STEPS: int = int(os.getenv("CONCIERGE_MAX_STEPS", "8"))
     JWT_SECRET: str = os.getenv("JWT_SECRET", "fictional-demo-jwt-secret-not-for-production")

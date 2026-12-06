@@ -161,17 +161,13 @@ async def _execute_tool_via_mcp(
 ) -> Any:
     """Execute tool strictly through the MCP client.
 
-    Both session_id and user_id are passed in meta so the MCP server can:
-    1. Log to concierge_tool_calls by session_id
-    2. Resolve user identity from user_id directly (fallback when DBs differ)
-    3. Use the caller's db_url if running against a specific DB instance (e.g. tests)
+    session_id is passed in _meta under the key 'io.tripbuddy/session_id'.
+    The MCP server resolves user identity from concierge_sessions.
     """
     meta: Dict[str, Any] = {
-        "session_id": session_id,
+        "io.tripbuddy/session_id": session_id,
         "db_url": settings.DATABASE_URL,
     }
-    if user_id:
-        meta["user_id"] = user_id
 
     res = await mcp_client.call_tool(tool_name, arguments, meta=meta)
 
@@ -298,6 +294,7 @@ async def _run_anthropic_loop(
                 json={
                     "model": settings.LLM_MODEL,
                     "max_tokens": 1024,
+                    "temperature": settings.LLM_TEMPERATURE,
                     "system": SYSTEM_PROMPT,
                     "tools": anthropic_tools,
                     "messages": messages,
@@ -375,6 +372,7 @@ async def _run_openai_loop(
                 },
                 json={
                     "model": settings.LLM_MODEL,
+                    "temperature": settings.LLM_TEMPERATURE,
                     "messages": messages,
                     "tools": openai_tools,
                 },
@@ -456,6 +454,7 @@ async def _run_gemini_loop(
                 config=gtypes.GenerateContentConfig(
                     tools=gemini_tools,
                     system_instruction=SYSTEM_PROMPT,
+                    temperature=settings.LLM_TEMPERATURE,
                     automatic_function_calling=gtypes.AutomaticFunctionCallingConfig(
                         disable=True
                     ),
@@ -472,6 +471,7 @@ async def _run_gemini_loop(
                     config=gtypes.GenerateContentConfig(
                         tools=gemini_tools,
                         system_instruction=SYSTEM_PROMPT,
+                        temperature=settings.LLM_TEMPERATURE,
                         automatic_function_calling=gtypes.AutomaticFunctionCallingConfig(
                             disable=True
                         ),

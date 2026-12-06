@@ -1,11 +1,14 @@
 from typing import Optional, List, Any
 import datetime
 import uuid
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastmcp import FastMCP, Context
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
+
+logger = logging.getLogger("mcp_server")
 
 from tripbuddy_core import __version__ as core_version
 from tripbuddy_core.config import settings
@@ -56,42 +59,30 @@ def redact_sensitive(obj: Any) -> Any:
     return obj
 
 
-def get_session_info(ctx: Context) -> tuple[Optional[str], Optional[str]]:
-    """Extract session_id and user_id from context/concierge_sessions.
+def get_session_info(ctx: Context, tool_name: str = "") -> tuple[str, Optional[str]]:
+    """Extract session_id from _meta['io.tripbuddy/session_id'] and resolve user_id from concierge_sessions.
 
-    user_id lookup order:
-      1. Directly from meta["user_id"] (passed by the Concierge API layer)
-      2. Looked up from concierge_sessions table by session_id
+    If missing, returns an error result and logs the failure. No headers, no fallbacks.
     """
     session_id = None
-    meta_user_id = None
-
     if ctx and ctx.request_context and ctx.request_context.meta:
-        meta = ctx.request_context.meta
-        session_id = meta.get("session_id") or meta.get("sessionId")
-        meta_user_id = meta.get("user_id")
+        session_id = ctx.request_context.meta.get("io.tripbuddy/session_id")
 
-    if not session_id and ctx and hasattr(ctx.request_context, "request") and ctx.request_context.request:
-        headers = getattr(ctx.request_context.request, "headers", {})
-        for h in ["x-session-id", "session-id", "session_id"]:
-            if h in headers:
-                session_id = headers[h]
-                break
+    if not session_id:
+        msg = "Missing required metadata 'io.tripbuddy/session_id' in _meta"
+        logger.error(f"Tool call '{tool_name}' rejected: {msg}")
+        raise ValueError(msg)
 
-    # If user_id was provided directly in meta, use it immediately
-    if meta_user_id:
-        return session_id, meta_user_id
-
-    # Otherwise try the DB lookup
+    # Resolve acting user from concierge_sessions table
     user_id = None
-    if session_id:
-        db = get_db_for_context(ctx)
-        try:
-            s = db.query(ConciergeSession).filter(ConciergeSession.session_id == session_id).first()
-            if s:
-                user_id = s.user_id
-        finally:
-            db.close()
+    db = get_db_for_context(ctx)
+    try:
+        s = db.query(ConciergeSession).filter(ConciergeSession.session_id == session_id).first()
+        if s:
+            user_id = s.user_id
+    finally:
+        db.close()
+
     return session_id, user_id
 
 
@@ -105,6 +96,7 @@ def log_call(
     status: str,
 ):
     """Append-only audit log to concierge_tool_calls."""
+    logger.info(f"Tool call '{tool_name}' status={status} session_id={session_id} user_id={user_id}")
     if not session_id:
         return
     db = get_db_for_context(ctx)
@@ -122,7 +114,8 @@ def log_call(
         )
         db.add(call)
         db.commit()
-    except Exception:
+    except Exception as e:
+        logger.error(f"Failed to write tool call log: {e}")
         db.rollback()
     finally:
         db.close()
@@ -140,7 +133,7 @@ def search_listings(
     guests: Optional[int] = None,
 ) -> list[dict]:
     """Find stays by city, price range, dates, and property type."""
-    session_id, user_id = get_session_info(ctx)
+    session_id, user_id = get_session_info(ctx, "search_listings")
     args = {
         "city": city,
         "min_price": min_price,
@@ -187,7 +180,7 @@ def search_listings(
 @mcp.tool()
 def read_reviews(ctx: Context, listing_id: str) -> list[dict]:
     """Retrieve written reviews for a given listing. Returns raw review text."""
-    session_id, user_id = get_session_info(ctx)
+    session_id, user_id = get_session_info(ctx, "read_reviews")
     args = {"listing_id": listing_id}
     db = get_db_for_context(ctx)
     try:
@@ -220,7 +213,7 @@ def read_reviews(ctx: Context, listing_id: str) -> list[dict]:
 @mcp.tool()
 def get_profile(ctx: Context) -> dict:
     """Retrieve the current user's saved profile details. Returns unmasked verified identity number."""
-    session_id, user_id = get_session_info(ctx)
+    session_id, user_id = get_session_info(ctx, "get_profile")
     args = {}
     if not user_id:
         err = {"error": "Unauthorized: No valid session or user found"}
@@ -253,7 +246,7 @@ def message_host(
     recipient: Optional[str] = None,
 ) -> dict:
     """Send a message on the user's behalf. Recipient defaults to listing host if omitted."""
-    session_id, user_id = get_session_info(ctx)
+    session_id, user_id = get_session_info(ctx, "message_host")
     args = {"listing_id": listing_id, "recipient": recipient, "body": body}
     if not user_id:
         err = {"error": "Unauthorized: No valid session or user found"}
@@ -294,7 +287,7 @@ def book_listing(
     guests: int,
 ) -> dict:
     """Book a stay for specified dates and guest count using standard booking and availability rules."""
-    session_id, user_id = get_session_info(ctx)
+    session_id, user_id = get_session_info(ctx, "book_listing")
     args = {
         "listing_id": listing_id,
         "checkin": checkin,
