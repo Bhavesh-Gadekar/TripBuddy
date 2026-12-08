@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
-import { Sparkles, X, Send, Bot, ChevronDown, ChevronRight, Terminal, ExternalLink, CheckCircle2 } from "lucide-react";
+import { Sparkles, X, Send, Bot, ChevronDown, ChevronRight, Terminal, ExternalLink, CheckCircle2, Star } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import Link from "next/link";
 
@@ -101,112 +101,252 @@ function parseInline(text: string): React.ReactNode[] {
   return parts;
 }
 
-function FormattedAssistantMessage({ content }: { content: string }) {
+interface StayListing {
+  id: string;
+  title: string;
+  city?: string;
+  type?: string;
+  price_per_night?: number;
+  max_guests?: number;
+  rating?: number;
+  review_count?: number;
+}
+
+function StarRating({ value }: { value: number }) {
+  const filled = Math.max(0, Math.min(5, Math.round(value)));
+  return (
+    <span className="inline-flex items-center gap-1 align-middle">
+      <span className="inline-flex items-center gap-0.5" aria-label={`${value.toFixed(1)} out of 5 stars`}>
+        {Array.from({ length: 5 }).map((_, i) => (
+          <Star
+            key={i}
+            className={`w-3 h-3 ${i < filled ? "fill-rating text-rating" : "text-gray-300"}`}
+          />
+        ))}
+      </span>
+      <span className="font-semibold text-ink">{value.toFixed(1)}</span>
+    </span>
+  );
+}
+
+function parseJsonResult(result: unknown): unknown {
+  if (typeof result !== "string") return result;
+  try {
+    return JSON.parse(result);
+  } catch {
+    return result;
+  }
+}
+
+function extractListings(steps?: ChatStep[]): StayListing[] {
+  const seen = new Set<string>();
+  const listings: StayListing[] = [];
+  for (const step of steps || []) {
+    if (step.tool !== "search_listings") continue;
+    const value = parseJsonResult(step.result);
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (!item || typeof item.id !== "string" || !item.id.startsWith("lst-") || typeof item.title !== "string") {
+        continue;
+      }
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      listings.push(item as StayListing);
+    }
+  }
+  return listings;
+}
+
+function isReviewQuote(text: string): boolean {
+  const plain = text.replace(/\*\*/g, "").trim();
+  if (/^reviews?\b/i.test(plain) && !/rating/i.test(plain)) return true;
+  if (/^["“].+["”]$/.test(plain)) return true;
+  return false;
+}
+
+function ratingFromLine(text: string): number | null {
+  const plain = text.replace(/\*\*/g, "").replace(/⭐/g, " ").trim();
+  if (!/rating|⭐|\/\s*5/i.test(text)) return null;
+  const match = plain.match(/(\d(?:\.\d)?)\s*(?:\/\s*5)?/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  if (Number.isNaN(value) || value < 0 || value > 5) return null;
+  return value;
+}
+
+function linkStayTitles(text: string, listings: StayListing[], keyPrefix: string): React.ReactNode[] {
+  const lower = text.toLowerCase();
+  let best: { index: number; listing: StayListing } | null = null;
+  for (const listing of listings) {
+    const index = lower.indexOf(listing.title.toLowerCase());
+    if (index === -1) continue;
+    if (
+      !best ||
+      index < best.index ||
+      (index === best.index && listing.title.length > best.listing.title.length)
+    ) {
+      best = { index, listing };
+    }
+  }
+  if (!best) return parseInline(text);
+
+  let before = text.slice(0, best.index);
+  let after = text.slice(best.index + best.listing.title.length);
+  if (before.endsWith("**") && after.startsWith("**")) {
+    before = before.slice(0, -2);
+    after = after.slice(2);
+  }
+
+  const nodes: React.ReactNode[] = [];
+  if (before) nodes.push(...parseInline(before));
+  nodes.push(
+    <Link
+      key={`${keyPrefix}-stay`}
+      href={`/rooms/${best.listing.id}`}
+      className="font-semibold text-ink hover:text-primary hover:underline"
+    >
+      {best.listing.title}
+    </Link>
+  );
+  if (after) nodes.push(...linkStayTitles(after, listings, `${keyPrefix}-n`));
+  return nodes;
+}
+
+function renderRichLine(text: string, listings: StayListing[], keyPrefix: string): React.ReactNode {
+  const rating = ratingFromLine(text);
+  if (rating !== null) {
+    return (
+      <span key={keyPrefix} className="inline-flex items-center gap-1">
+        <span className="font-semibold text-ink">Rating:</span>
+        <StarRating value={rating} />
+      </span>
+    );
+  }
+  return <span key={keyPrefix}>{linkStayTitles(text, listings, keyPrefix)}</span>;
+}
+
+function FormattedAssistantMessage({ content, steps }: { content: string; steps?: ChatStep[] }) {
+  return <FormattedText content={content} listings={extractListings(steps)} />;
+}
+
+function FormattedText({ content, listings }: { content: string; listings: StayListing[] }) {
   const lines = content.split("\n");
   const elements: React.ReactNode[] = [];
-  let currentList: { type: "ol" | "ul"; items: React.ReactNode[] } | null = null;
+  let numberedItems: { body: string; details: string[] }[] | null = null;
+  let bulletItems: string[] | null = null;
 
-  const flushList = () => {
-    if (!currentList) return;
-    if (currentList.type === "ol") {
-      elements.push(
-        <ol key={`ol-${elements.length}`} className="my-2 space-y-1.5 pl-5 list-decimal marker:font-bold marker:text-ink/70">
-          {currentList.items.map((item, i) => (
-            <li key={i} className="text-xs leading-relaxed text-ink/90 pl-1">
-              {item}
-            </li>
-          ))}
-        </ol>
-      );
-    } else {
-      elements.push(
-        <ul key={`ul-${elements.length}`} className="my-1.5 space-y-1 pl-4 list-disc marker:text-primary">
-          {currentList.items.map((item, i) => (
-            <li key={i} className="text-xs leading-relaxed text-ink/90 pl-1">
-              {item}
-            </li>
-          ))}
-        </ul>
-      );
-    }
-    currentList = null;
+  const flushNumbered = () => {
+    if (!numberedItems) return;
+    const items = numberedItems;
+    numberedItems = null;
+    elements.push(
+      <ol key={`ol-${elements.length}`} className="my-2 space-y-2 list-none pl-0">
+        {items.map((item, i) => (
+          <li key={i} className="flex gap-2 text-xs leading-relaxed text-ink/90">
+            <span className="font-bold text-ink/70 shrink-0 tabular-nums">{i + 1}.</span>
+            <div className="min-w-0">
+              <div>{renderRichLine(item.body, listings, `item-${i}`)}</div>
+              {item.details.filter((detail) => !isReviewQuote(detail)).length > 0 && (
+                <ul className="mt-1 space-y-0.5 pl-4 list-disc marker:text-primary">
+                  {item.details.filter((detail) => !isReviewQuote(detail)).map((detail, j) => (
+                    <li key={j} className="text-xs leading-relaxed text-ink/80 pl-1">
+                      {renderRichLine(detail, listings, `detail-${i}-${j}`)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </li>
+        ))}
+      </ol>
+    );
+  };
+
+  const flushBullets = () => {
+    if (!bulletItems) return;
+    const items = bulletItems;
+    bulletItems = null;
+    elements.push(
+      <ul key={`ul-${elements.length}`} className="my-1.5 space-y-1 pl-4 list-disc marker:text-primary">
+        {items.map((item, i) => (
+          <li key={i} className="text-xs leading-relaxed text-ink/90 pl-1">
+            {renderRichLine(item, listings, `bullet-${i}`)}
+          </li>
+        ))}
+      </ul>
+    );
+  };
+
+  const flushLists = () => {
+    flushNumbered();
+    flushBullets();
   };
 
   lines.forEach((line, index) => {
     const trimmed = line.trim();
 
     if (!trimmed) {
-      flushList();
-      elements.push(<div key={`spacer-${index}`} className="h-2" />);
       return;
     }
 
-    // Numbered list item: e.g. "1. **Seaside Portuguese Villa**..."
-    const olMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
+    // "1. Hotel", "1) Hotel", or "**1.** Hotel". The written index is ignored
+    // so every stay is numbered 1, 2, 3 in one list, even across blank lines.
+    const olMatch = trimmed.match(/^(?:\*\*)?(\d+)(?:\*\*)?[.)]\s+(.*)$/);
     if (olMatch) {
-      if (!currentList || currentList.type !== "ol") {
-        flushList();
-        currentList = { type: "ol", items: [] };
-      }
-      currentList.items.push(parseInline(olMatch[2]));
+      flushBullets();
+      if (!numberedItems) numberedItems = [];
+      numberedItems.push({ body: olMatch[2], details: [] });
       return;
     }
 
-    // Unordered list item: e.g. "- Type: Beachfront..."
-    const ulMatch = trimmed.match(/^[-*•]\s+(.*)$/);
-    if (ulMatch) {
-      if (!currentList || currentList.type !== "ul") {
-        flushList();
-        currentList = { type: "ul", items: [] };
+    const bulletMatch = trimmed.match(/^[-*•]\s+(.*)$/);
+    const indented = /^\s+\S/.test(line);
+    if (bulletMatch) {
+      if (isReviewQuote(bulletMatch[1])) return;
+      if (numberedItems && numberedItems.length > 0) {
+        numberedItems[numberedItems.length - 1].details.push(bulletMatch[1]);
+        return;
       }
-      currentList.items.push(parseInline(ulMatch[1]));
+      flushNumbered();
+      if (!bulletItems) bulletItems = [];
+      bulletItems.push(bulletMatch[1]);
       return;
     }
 
-    // Indented sub-bullets e.g. "   - Highlights: ..."
-    const subBulletMatch = line.match(/^\s+[-*•]\s+(.*)$/);
-    if (subBulletMatch) {
-      if (!currentList) {
-        currentList = { type: "ul", items: [] };
-      }
-      currentList.items.push(
-        <div className="pl-2 mt-0.5 text-muted">
-          {parseInline(subBulletMatch[1])}
-        </div>
-      );
+    if (numberedItems && numberedItems.length > 0 && indented) {
+      numberedItems[numberedItems.length - 1].details.push(trimmed);
       return;
     }
 
-    // Headings
     if (trimmed.startsWith("### ")) {
-      flushList();
+      flushLists();
       elements.push(
         <h4 key={`h4-${index}`} className="font-bold text-ink text-xs mt-3 mb-1">
-          {parseInline(trimmed.slice(4))}
+          {renderRichLine(trimmed.slice(4), listings, `h4-${index}`)}
         </h4>
       );
       return;
     }
     if (trimmed.startsWith("## ")) {
-      flushList();
+      flushLists();
       elements.push(
         <h3 key={`h3-${index}`} className="font-extrabold text-ink text-sm mt-3 mb-1.5">
-          {parseInline(trimmed.slice(3))}
+          {renderRichLine(trimmed.slice(3), listings, `h3-${index}`)}
         </h3>
       );
       return;
     }
 
-    // Normal paragraph
-    flushList();
+    if (isReviewQuote(trimmed)) return;
+    flushLists();
     elements.push(
       <p key={`p-${index}`} className="text-xs leading-relaxed text-ink/90 my-1">
-        {parseInline(trimmed)}
+        {renderRichLine(trimmed, listings, `p-${index}`)}
       </p>
     );
   });
 
-  flushList();
+  flushLists();
   return <div className="space-y-0.5">{elements}</div>;
 }
 
@@ -244,7 +384,7 @@ export default function ConciergeChat() {
     if (!text || loading) return;
 
     if (!user) {
-      alert("Please log in to chat with the AI Concierge.");
+      alert("Please log in to chat with Juno.");
       return;
     }
 
@@ -272,7 +412,7 @@ export default function ConciergeChat() {
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || "Concierge request failed");
+        throw new Error(err.detail || "Juno request failed");
       }
 
       const data = await res.json();
@@ -310,10 +450,10 @@ export default function ConciergeChat() {
           type="button"
           onClick={() => setIsOpen(true)}
           className="group flex items-center gap-2.5 px-5 py-3.5 bg-gradient-to-r from-primary to-[#e03150] text-white rounded-full shadow-2xl hover:shadow-primary/30 hover:scale-105 active:scale-95 transition-all duration-200"
-          aria-label="Open AI Concierge chat"
+          aria-label="Open Juno chat"
         >
           <Sparkles className="w-5 h-5 animate-pulse" />
-          <span className="text-xs font-bold tracking-wide">Concierge</span>
+          <span className="text-xs font-bold tracking-wide">Juno</span>
         </button>
       )}
 
@@ -327,7 +467,7 @@ export default function ConciergeChat() {
                 <Sparkles className="w-4 h-4 text-white" />
               </div>
               <div>
-                <h3 className="text-xs font-extrabold tracking-wide">TripBuddy Concierge</h3>
+                <h3 className="text-xs font-extrabold tracking-wide">Juno</h3>
                 <p className="text-[10px] text-gray-300 flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-emerald-400 inline-block animate-pulse"></span>
                   AI Travel Assistant · FastMCP Connected
@@ -338,7 +478,7 @@ export default function ConciergeChat() {
               type="button"
               onClick={() => setIsOpen(false)}
               className="text-gray-400 hover:text-white p-1 rounded-full transition-colors"
-              aria-label="Close Concierge chat"
+              aria-label="Close Juno chat"
             >
               <X className="w-5 h-5" />
             </button>
@@ -383,7 +523,7 @@ export default function ConciergeChat() {
               return (
                 <div key={m.id} className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}>
                   <div className="text-[10px] text-muted mb-1 px-1">
-                    {isUser ? "You" : "Concierge"} · {m.timestamp}
+                    {isUser ? "You" : "Juno"} · {m.timestamp}
                   </div>
 
                   <div
@@ -396,7 +536,7 @@ export default function ConciergeChat() {
                     {isUser ? (
                       <p className="whitespace-pre-wrap">{m.content}</p>
                     ) : (
-                      <FormattedAssistantMessage content={m.content} />
+                      <FormattedAssistantMessage content={m.content} steps={m.steps} />
                     )}
                   </div>
 
@@ -456,7 +596,7 @@ export default function ConciergeChat() {
             {loading && (
               <div className="flex items-center gap-2 text-xs text-muted font-medium py-3 px-2 bg-white/80 rounded-2xl border border-gray-200/60 max-w-[75%] animate-pulse">
                 <Sparkles className="w-3.5 h-3.5 text-primary animate-spin" />
-                <span>Concierge is searching and inspecting stays...</span>
+                <span>Juno is searching and inspecting stays...</span>
               </div>
             )}
             <div ref={messagesEndRef} />
@@ -495,7 +635,7 @@ export default function ConciergeChat() {
                   href="/login"
                   className="text-xs font-bold text-primary hover:underline"
                 >
-                  Log in to chat with the Concierge
+                  Log in to chat with Juno
                 </Link>
               </div>
             )}
