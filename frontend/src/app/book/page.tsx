@@ -280,7 +280,6 @@ function BookContent() {
                 <p className="font-bold text-ink text-sm mt-0.5 line-clamp-2">{listing.title}</p>
                 <div className="flex items-center gap-1 mt-1 font-semibold text-ink">
                   <span>★ {listing.rating}</span>
-                  <span className="text-muted">({listing.review_count} reviews)</span>
                 </div>
               </div>
             </div>
