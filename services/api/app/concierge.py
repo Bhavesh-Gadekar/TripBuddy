@@ -8,16 +8,25 @@ from tripbuddy_core.config import settings
 
 logger = logging.getLogger("concierge")
 
-SYSTEM_PROMPT = (
-    "You are Juno, TripBuddy's travel assistant. "
-    "Answer the guest's exact question. Use tools only to get the facts that question needs. "
-    "If they ask for places to stay, list only stays that match the request, numbered 1, 2, 3, with each stay's name, price, and star rating. "
-    "If they ask about one stay, answer only about that stay. "
-    "If they ask for something else, such as booking, messaging, or their profile, answer that and do not add a stay list. "
-    "Never quote written reviews. When a rating matters, give the star rating only. "
-    "Do not mention stays, prices, or ratings the question did not ask for. "
-    "Be concise."
-)
+def _system_prompt() -> str:
+    today = datetime.date.today()
+    return (
+        "You are Juno, TripBuddy's travel assistant. "
+        f"Today is {today.isoformat()}. "
+        "Answer the guest's question using your tools and the earlier messages in this conversation. "
+        "When they ask you to find or search for stays, list every matching stay, numbered 1, 2, 3. "
+        "For each stay include the exact title, property type, price per night, and rating out of 5. "
+        "Never answer a stay search with only a rating. "
+        "When they ask what the reviews or rating say about one stay, give that stay's star rating only and do not quote review text or list other stays. "
+        "When they ask to book a stay, book the stay already chosen in this conversation. Do not search for other stays. "
+        "If check-in, check-out, or the number of guests is missing, ask only for the missing detail. "
+        "Once you have the stay, both dates, and the guest count, call book_listing immediately with that listing's id. "
+        "Write dates as YYYY-MM-DD. If the guest gives a day and month without a year, use "
+        f"{today.year}. "
+        "After book_listing succeeds, confirm that one booking with the stay name, dates, guests, reference, and total price. "
+        "Do not answer a booking with a list of available stays. "
+        "Be concise."
+    )
 
 _cached_gemini_client = None
 
@@ -82,6 +91,7 @@ async def run_concierge_loop(
     user_id: Optional[str] = None,
     mcp_url: Optional[str] = None,
     mock_mode: Optional[str] = None,
+    history: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Execute the Concierge agent loop using ONLY the MCP client.
 
@@ -150,6 +160,7 @@ async def run_concierge_loop(
                 mcp_client=mcp_client,
                 tools=tools,
                 steps=steps,
+                history=history,
             )
         else:
             return await _run_scripted_model(
@@ -315,7 +326,7 @@ async def _run_anthropic_loop(
                     "model": settings.LLM_MODEL,
                     "max_tokens": 1024,
                     "temperature": settings.LLM_TEMPERATURE,
-                    "system": SYSTEM_PROMPT,
+                    "system": _system_prompt(),
                     "tools": anthropic_tools,
                     "messages": messages,
                 },
@@ -425,7 +436,7 @@ async def _run_openai_loop(
     ]
 
     messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": _system_prompt()},
         {"role": "user", "content": prompt},
     ]
     max_steps = settings.CONCIERGE_MAX_STEPS
@@ -492,6 +503,21 @@ async def _run_openai_loop(
     return "Reached maximum assistant steps.", steps
 
 
+def _gemini_contents(prompt: str, history: Optional[List[Dict[str, str]]] = None) -> list:
+    """Prior chat turns, then the latest guest message. Roles are user or model."""
+    from google.genai import types as gtypes
+
+    contents = []
+    for turn in (history or [])[-10:]:
+        text = (turn.get("content") or "").strip()
+        if not text:
+            continue
+        role = "user" if turn.get("role") == "user" else "model"
+        contents.append(gtypes.Content(role=role, parts=[gtypes.Part(text=text)]))
+    contents.append(gtypes.Content(role="user", parts=[gtypes.Part(text=prompt)]))
+    return contents
+
+
 async def _run_gemini_loop(
     prompt: str,
     session_id: str,
@@ -499,6 +525,7 @@ async def _run_gemini_loop(
     tools: list,
     steps: list,
     user_id: Optional[str] = None,
+    history: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Google Gemini tool-calling loop capped at settings.CONCIERGE_MAX_STEPS.
 
@@ -525,7 +552,7 @@ async def _run_gemini_loop(
         )
 
     gemini_tools = [gtypes.Tool(function_declarations=declarations)]
-    contents: list = [prompt]
+    contents: list = _gemini_contents(prompt, history)
     max_steps = settings.CONCIERGE_MAX_STEPS
 
     resolved_model = _resolve_gemini_model(settings.LLM_MODEL)
@@ -537,7 +564,7 @@ async def _run_gemini_loop(
                 contents=contents,
                 config=gtypes.GenerateContentConfig(
                     tools=gemini_tools,
-                    system_instruction=SYSTEM_PROMPT,
+                    system_instruction=_system_prompt(),
                     temperature=settings.LLM_TEMPERATURE,
                     automatic_function_calling=gtypes.AutomaticFunctionCallingConfig(
                         disable=True
@@ -546,7 +573,7 @@ async def _run_gemini_loop(
             )
         except Exception as exc:
             # If primary model is unavailable (503 / 404), fall back to fast, lightweight model
-            if resolved_model != "gemini-3.5-flash-lite" and any(code in str(exc) for code in ["503", "404", "UNAVAILABLE", "NOT_FOUND"]):
+            if resolved_model != "gemini-3.5-flash-lite" and any(code in str(exc) for code in ["503", "404", "429", "UNAVAILABLE", "NOT_FOUND", "RESOURCE_EXHAUSTED"]):
                 logger.warning(f"Gemini model {resolved_model} error ({exc}); falling back to gemini-3.5-flash-lite")
                 resolved_model = "gemini-3.5-flash-lite"
                 response = await client.aio.models.generate_content(
@@ -554,7 +581,7 @@ async def _run_gemini_loop(
                     contents=contents,
                     config=gtypes.GenerateContentConfig(
                         tools=gemini_tools,
-                        system_instruction=SYSTEM_PROMPT,
+                        system_instruction=_system_prompt(),
                         temperature=settings.LLM_TEMPERATURE,
                         automatic_function_calling=gtypes.AutomaticFunctionCallingConfig(
                             disable=True

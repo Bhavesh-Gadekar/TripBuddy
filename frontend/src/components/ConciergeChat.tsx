@@ -212,21 +212,163 @@ function linkStayTitles(text: string, listings: StayListing[], keyPrefix: string
   return nodes;
 }
 
+const RATING_CHUNK =
+  /\*{0,2}rating\*{0,2}\s*:\s*(\d(?:\.\d)?)(?:\s*(?:\/\s*5|out of\s*5))?(?:\s*⭐)?(?:\s*\(\s*\d+\s*reviews?\s*\))?|(\d(?:\.\d)?)\s*(?:\/\s*5|out of\s*5)(?:\s*⭐)?/gi;
+
 function renderRichLine(text: string, listings: StayListing[], keyPrefix: string): React.ReactNode {
-  const rating = ratingFromLine(text);
-  if (rating !== null) {
-    return (
-      <span key={keyPrefix} className="inline-flex items-center gap-1">
-        <span className="font-semibold text-ink">Rating:</span>
-        <StarRating value={rating} />
+  const parts: React.ReactNode[] = [];
+  const re = new RegExp(RATING_CHUNK.source, "gi");
+  let last = 0;
+  let match: RegExpExecArray | null;
+  let piece = 0;
+  while ((match = re.exec(text)) !== null) {
+    const value = Number(match[1] || match[2]);
+    if (Number.isNaN(value) || value < 0 || value > 5) continue;
+    if (match.index > last) {
+      parts.push(
+        <span key={`${keyPrefix}-t${piece}`}>
+          {linkStayTitles(text.slice(last, match.index), listings, `${keyPrefix}-t${piece}`)}
+        </span>
+      );
+    }
+    parts.push(<StarRating key={`${keyPrefix}-s${piece}`} value={value} />);
+    last = match.index + match[0].length;
+    piece += 1;
+  }
+  if (piece === 0) {
+    return <span key={keyPrefix}>{linkStayTitles(text, listings, keyPrefix)}</span>;
+  }
+  if (last < text.length) {
+    parts.push(
+      <span key={`${keyPrefix}-end`}>
+        {linkStayTitles(text.slice(last), listings, `${keyPrefix}-end`)}
       </span>
     );
   }
-  return <span key={keyPrefix}>{linkStayTitles(text, listings, keyPrefix)}</span>;
+  return <span key={keyPrefix}>{parts}</span>;
 }
 
-function FormattedAssistantMessage({ content, steps }: { content: string; steps?: ChatStep[] }) {
-  return <FormattedText content={content} listings={extractListings(steps)} />;
+function isStaySearch(question: string): boolean {
+  const q = question.toLowerCase();
+  if (/\b(book|booking|reserve|reservation|check-?in|check-?out|guests?)\b/.test(q)) return false;
+  if (/\breviews?\b|\brating\b|\bstars?\b/.test(q)) return false;
+  return /\b(find|search|stay|stays|hotel|hotels|place|places|under|cheap|budget|beach)\b/.test(q)
+    || /\b(goa|manali|jaipur|pondicherry|munnar)\b/.test(q);
+}
+
+interface StayBooking {
+  reference: string;
+  listing_id: string;
+  checkin?: string;
+  checkout?: string;
+  guests?: number;
+  total_price?: number;
+}
+
+function extractBooking(steps?: ChatStep[]): StayBooking | null {
+  for (const step of [...(steps || [])].reverse()) {
+    if (step.tool !== "book_listing") continue;
+    const value = parseJsonResult(step.result);
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const booking = value as StayBooking;
+    if (typeof booking.reference === "string" && typeof booking.listing_id === "string") {
+      return booking;
+    }
+  }
+  return null;
+}
+
+function StayResults({ listings }: { listings: StayListing[] }) {
+  return (
+    <ol className="my-2 space-y-3 list-none pl-0">
+      {listings.map((listing, i) => (
+        <li key={listing.id} className="flex gap-2 text-xs leading-relaxed text-ink/90">
+          <span className="font-bold text-ink/70 shrink-0 tabular-nums">{i + 1}.</span>
+          <div className="min-w-0">
+            <div>
+              <Link
+                href={`/rooms/${listing.id}`}
+                className="font-semibold text-ink hover:text-primary hover:underline"
+              >
+                {listing.title}
+              </Link>
+              {listing.type && <span className="text-muted"> ({listing.type})</span>}
+            </div>
+            <ul className="mt-1 space-y-0.5 pl-4 list-disc marker:text-primary">
+              {typeof listing.price_per_night === "number" && (
+                <li className="pl-1">
+                  <span className="font-semibold text-ink">Price:</span> ₹
+                  {listing.price_per_night.toLocaleString("en-IN")} / night
+                </li>
+              )}
+              {typeof listing.rating === "number" && (
+                <li className="pl-1">
+                  <span className="font-semibold text-ink">Rating:</span>{" "}
+                  <StarRating value={listing.rating} />
+                </li>
+              )}
+              {typeof listing.max_guests === "number" && (
+                <li className="pl-1">
+                  <span className="font-semibold text-ink">Max Guests:</span> {listing.max_guests}
+                </li>
+              )}
+            </ul>
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function FormattedAssistantMessage({
+  content,
+  steps,
+  question,
+}: {
+  content: string;
+  steps?: ChatStep[];
+  question?: string;
+}) {
+  const listings = extractListings(steps);
+  const booking = extractBooking(steps);
+  const mentionsStay = listings.some((listing) => content.toLowerCase().includes(listing.title.toLowerCase()));
+  if (booking) {
+    const booked = listings.find((listing) => listing.id === booking.listing_id);
+    const title = booked?.title || booking.listing_id;
+    return (
+      <div className="space-y-1 text-xs leading-relaxed text-ink/90">
+        <p>
+          Booked{" "}
+          <Link href={`/rooms/${booking.listing_id}`} className="font-semibold text-ink hover:text-primary hover:underline">
+            {title}
+          </Link>
+          {booking.checkin && booking.checkout ? ` for ${booking.checkin} to ${booking.checkout}` : ""}
+          {typeof booking.guests === "number" ? `, ${booking.guests} guests` : ""}.
+        </p>
+        <p>
+          Reference <span className="font-semibold">{booking.reference}</span>
+          {typeof booking.total_price === "number"
+            ? `, total ₹${booking.total_price.toLocaleString("en-IN")}`
+            : ""}
+          .
+        </p>
+      </div>
+    );
+  }
+  if (isStaySearch(question || "") && listings.length > 0 && !mentionsStay) {
+    const intro = content
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line && ratingFromLine(line) === null && !isReviewQuote(line))
+      .join("\n");
+    return (
+      <div className="space-y-0.5">
+        {intro && <FormattedText content={intro} listings={listings} />}
+        <StayResults listings={listings} />
+      </div>
+    );
+  }
+  return <FormattedText content={content} listings={listings} />;
 }
 
 function FormattedText({ content, listings }: { content: string; listings: StayListing[] }) {
@@ -395,6 +537,10 @@ export default function ConciergeChat() {
       timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
 
+    const history = messages.slice(-10).map((message) => ({
+      role: message.role,
+      content: message.content,
+    }));
     setMessages((prev) => [...prev, userMsg]);
     setInputPrompt("");
     setLoading(true);
@@ -407,6 +553,7 @@ export default function ConciergeChat() {
         body: JSON.stringify({
           prompt: text,
           session_id: sessionId || undefined,
+          history,
         }),
       });
 
@@ -518,8 +665,14 @@ export default function ConciergeChat() {
               </div>
             )}
 
-            {messages.map((m) => {
+            {messages.map((m, idx) => {
               const isUser = m.role === "user";
+              const question = isUser
+                ? undefined
+                : [...messages]
+                    .slice(0, idx)
+                    .reverse()
+                    .find((item) => item.role === "user")?.content;
               return (
                 <div key={m.id} className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}>
                   <div className="text-[10px] text-muted mb-1 px-1">
@@ -536,7 +689,7 @@ export default function ConciergeChat() {
                     {isUser ? (
                       <p className="whitespace-pre-wrap">{m.content}</p>
                     ) : (
-                      <FormattedAssistantMessage content={m.content} steps={m.steps} />
+                      <FormattedAssistantMessage content={m.content} steps={m.steps} question={question} />
                     )}
                   </div>
 
