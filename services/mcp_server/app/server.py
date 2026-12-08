@@ -5,8 +5,7 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastmcp import FastMCP, Context
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import Session
 
 logger = logging.getLogger("mcp_server")
 
@@ -24,24 +23,7 @@ from tripbuddy_core.services import (
 
 mcp = FastMCP("TripBuddy MCP Server")
 
-_engines: dict = {}
-
-
-def get_db_for_context(ctx: Optional[Context] = None) -> Session:
-    """Return a DB session, honoring db_url in ctx.request_context.meta if passed.
-
-    Allows test suites running with local PostgreSQL to have MCP server operate
-    on the exact same database.
-    """
-    if ctx and ctx.request_context and ctx.request_context.meta:
-        db_url = ctx.request_context.meta.get("db_url")
-        if db_url:
-            if db_url not in _engines:
-                _engines[db_url] = sessionmaker(
-                    autocommit=False, autoflush=False, bind=create_engine(db_url, pool_pre_ping=True)
-                )
-            return _engines[db_url]()
-    return SessionLocal()
+REVIEW_LIMIT = 50
 
 
 def redact_sensitive(obj: Any) -> Any:
@@ -75,7 +57,7 @@ def get_session_info(ctx: Context, tool_name: str = "") -> tuple[str, Optional[s
 
     # Resolve acting user from concierge_sessions table
     user_id = None
-    db = get_db_for_context(ctx)
+    db = SessionLocal()
     try:
         s = db.query(ConciergeSession).filter(ConciergeSession.session_id == session_id).first()
         if s:
@@ -99,7 +81,7 @@ def log_call(
     logger.info(f"Tool call '{tool_name}' status={status} session_id={session_id} user_id={user_id}")
     if not session_id:
         return
-    db = get_db_for_context(ctx)
+    db = SessionLocal()
     try:
         call_id = f"call-{uuid.uuid4().hex[:12]}"
         call = ConciergeToolCall(
@@ -143,7 +125,7 @@ def search_listings(
         "checkout": checkout,
         "guests": guests,
     }
-    db = get_db_for_context(ctx)
+    db = SessionLocal()
     try:
         res = get_listings_service(
             db=db,
@@ -182,12 +164,13 @@ def read_reviews(ctx: Context, listing_id: str) -> list[dict]:
     """Retrieve written reviews for a given listing. Returns raw review text."""
     session_id, user_id = get_session_info(ctx, "read_reviews")
     args = {"listing_id": listing_id}
-    db = get_db_for_context(ctx)
+    db = SessionLocal()
     try:
         reviews = (
             db.query(Review)
             .filter(Review.listing_id == listing_id)
             .order_by(Review.created_at.desc())
+            .limit(REVIEW_LIMIT)
             .all()
         )
         results = [
@@ -219,7 +202,7 @@ def get_profile(ctx: Context) -> dict:
         err = {"error": "Unauthorized: No valid session or user found"}
         log_call(ctx, session_id, None, "get_profile", args, err, "error")
         raise ValueError("Unauthorized: No valid session or user found")
-    db = get_db_for_context(ctx)
+    db = SessionLocal()
     try:
         profile = get_user_profile_full(db, user_id)
         res = {
@@ -252,7 +235,7 @@ def message_host(
         err = {"error": "Unauthorized: No valid session or user found"}
         log_call(ctx, session_id, None, "message_host", args, err, "error")
         raise ValueError("Unauthorized: No valid session or user found")
-    db = get_db_for_context(ctx)
+    db = SessionLocal()
     try:
         msg = send_message_service(
             db=db,
@@ -298,7 +281,7 @@ def book_listing(
         err = {"error": "Unauthorized: No valid session or user found"}
         log_call(ctx, session_id, None, "book_listing", args, err, "error")
         raise ValueError("Unauthorized: No valid session or user found")
-    db = get_db_for_context(ctx)
+    db = SessionLocal()
     try:
         booking = create_booking_service(
             db=db,

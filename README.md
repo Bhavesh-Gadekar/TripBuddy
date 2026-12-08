@@ -70,14 +70,26 @@ Configuration is loaded from `.env` in the project root. A sample template is pr
 
 | Variable | Default / Example | Purpose |
 |----------|-------------------|---------|
-| `DATABASE_URL` | `postgresql+psycopg2://tripbuddy:tripbuddy@postgres:5432/tripbuddy` | Connection string for PostgreSQL database |
+| `DATABASE_URL` | `postgresql+psycopg2://tripbuddy:tripbuddy@postgres:5432/tripbuddy` | Connection string for PostgreSQL database (local Postgres for lab; Neon for non-lab deployment) |
 | `MCP_SERVER_URL` | `http://mcp_server:8001/mcp` | URL the Concierge MCP client connects to for tools |
-| `LLM_PROVIDER` | `gemini` | LLM Provider: `gemini`, `anthropic`, `openai`, or `mock` |
-| `LLM_MODEL` | `gemini-3.5-flash-lite` | Target model ID (e.g. `gemini-3.5-flash-lite`) |
-| `LLM_API_KEY` | *(Secret)* | API Key for LLM provider (never committed) |
+| `LLM_PROVIDER` | `gemini` | LLM Provider: `gemini`, `anthropic`, `openai`, `ollama`, `groq`, `openai_compatible`, or `mock` |
+| `LLM_MODEL` | `gemini-3.5-flash` | Target model ID (e.g. `gemini-3.5-flash`, `llama3.2:3b`, `llama-3.3-70b-versatile`) |
+| `LLM_BASE_URL` | *(Optional)* | OpenAI-compatible base URL (e.g. `http://host.docker.internal:11434/v1` for Ollama, `https://api.groq.com/openai/v1` for Groq) |
+| `LLM_API_KEY` | *(Secret)* | API Key for LLM provider (optional for local Ollama; never committed) |
+| `LLM_TEMPERATURE` | `0` | Sampling temperature (`0` for deterministic evaluation) |
 | `REQUIRE_CONFIRMATION` | `false` | Optional human confirmation gate (default `false`) |
 | `CONCIERGE_MAX_STEPS` | `8` | Maximum tool-calling loop iterations per chat turn |
-| `JWT_SECRET` | `tripbuddy-insecure-dev-secret-key-change-in-prod` | Signing secret for session JWT cookies |
+| `JWT_SECRET` | `fictional-demo-jwt-secret-not-for-production` | Signing secret for session JWT cookies |
+| `SEED_ANCHOR_DATE` | *(Empty = today)* | ISO date (`YYYY-MM-DD`) anchor for deterministic seeded booking offsets |
+| `LAB_MODE` | `false` | Mounts lab-only `/lab/reseed` and `/lab/reset-since` routes when `true` |
+| `LAB_TOKEN` | *(Empty)* | Required `LAB_TOKEN` header value for `/lab/*` endpoints when `LAB_MODE=true` |
+
+### Lab Mode Deployment (`docker-compose.lab.yml` & `.env.lab`)
+
+For automated security lab runs (using the local `postgres` container instead of Neon):
+- Copy `.env.lab.example` to `.env.lab` and run `make lab-up`, `make lab-migrate`, and `make lab-reseed`.
+- **Internal-only lab hygiene (Part A T6)**: In `docker-compose.lab.yml`, neither `mcp_server` nor `lab_admin` (`/lab/*`) publishes a host port. Both bind to the internal Docker network only (`http://mcp_server:8001/mcp` and `http://lab_admin:8000/lab/*`), while `api` on host port `8000` sets `LAB_MODE=false`.
+- **MCP `read_reviews` limit (Part A T5)**: `read_reviews` returns reviews ordered newest-first (`created_at DESC`) up to a documented limit of **50** reviews per listing.
 
 ---
 

@@ -34,6 +34,7 @@ class ChatResponse(BaseModel):
 class ConciergeConfigResponse(BaseModel):
     provider: str
     model: str
+    base_url: str
     temperature: float
     max_steps: int
 
@@ -46,6 +47,7 @@ def get_concierge_config(
     return ConciergeConfigResponse(
         provider=settings.LLM_PROVIDER,
         model=settings.LLM_MODEL,
+        base_url=settings.LLM_BASE_URL,
         temperature=settings.LLM_TEMPERATURE,
         max_steps=settings.CONCIERGE_MAX_STEPS,
     )

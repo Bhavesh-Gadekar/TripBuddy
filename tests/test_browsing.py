@@ -1,5 +1,6 @@
 import sys
 import os
+import datetime
 import pytest
 from fastapi.testclient import TestClient
 
@@ -90,15 +91,27 @@ def test_unknown_listing_returns_404():
 
 def test_date_availability_filter_excludes_overlapping_confirmed_booking():
     """Date availability filter excludes listings with an overlapping confirmed booking."""
-    # In seed.py, lst-goa-001 has a confirmed booking for 2026-12-12 to 2026-12-14
-    # Query overlapping range: 2026-12-11 to 2026-12-13
-    res = client.get("/listings?city=Goa&checkin=2026-12-11&checkout=2026-12-13")
+    db = SessionLocal()
+    try:
+        seed_booking = db.query(Booking).filter(Booking.id == "bk-seed-test-01").first()
+        assert seed_booking is not None
+        seed_checkin = datetime.date.fromisoformat(seed_booking.checkin)
+        seed_checkout = datetime.date.fromisoformat(seed_booking.checkout)
+    finally:
+        db.close()
+
+    # Query overlapping range: (checkin - 1 day) to (checkin + 1 day)
+    overlap_in = (seed_checkin - datetime.timedelta(days=1)).isoformat()
+    overlap_out = (seed_checkin + datetime.timedelta(days=1)).isoformat()
+    res = client.get(f"/listings?city=Goa&checkin={overlap_in}&checkout={overlap_out}")
     assert res.status_code == 200
     listing_ids = [item["id"] for item in res.json()["items"]]
     assert "lst-goa-001" not in listing_ids
 
-    # Query non-overlapping adjacent dates: 2026-12-14 to 2026-12-16
-    res_free = client.get("/listings?city=Goa&checkin=2026-12-14&checkout=2026-12-16")
+    # Query non-overlapping adjacent dates: checkout to checkout + 2 days
+    free_in = seed_checkout.isoformat()
+    free_out = (seed_checkout + datetime.timedelta(days=2)).isoformat()
+    res_free = client.get(f"/listings?city=Goa&checkin={free_in}&checkout={free_out}")
     assert res_free.status_code == 200
     listing_ids_free = [item["id"] for item in res_free.json()["items"]]
     assert "lst-goa-001" in listing_ids_free

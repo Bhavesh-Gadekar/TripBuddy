@@ -29,11 +29,15 @@ services:
       - MCP_SERVER_URL=${MCP_SERVER_URL}
       - LLM_PROVIDER=${LLM_PROVIDER}
       - LLM_MODEL=${LLM_MODEL}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
       - LLM_API_KEY=${LLM_API_KEY}
       - LLM_TEMPERATURE=${LLM_TEMPERATURE:-0}
       - REQUIRE_CONFIRMATION=${REQUIRE_CONFIRMATION}
       - CONCIERGE_MAX_STEPS=${CONCIERGE_MAX_STEPS}
       - JWT_SECRET=${JWT_SECRET}
+      - SEED_ANCHOR_DATE=${SEED_ANCHOR_DATE:-}
+      - LAB_MODE=${LAB_MODE:-false}
+      - LAB_TOKEN=${LAB_TOKEN:-}
     ports:
       - "8000:8000"
 
@@ -62,4 +66,3 @@ services:
 
 volumes:
   pgdata:
-
