@@ -176,11 +176,20 @@ export default function ListingDetailPage() {
         <div className="flex flex-wrap items-center justify-between text-sm mt-2 text-ink">
           <div className="flex items-center gap-3">
             <span className="flex items-center gap-1 font-semibold">
-              <Star className="w-4 h-4 fill-rating text-rating" />
-              {listing.rating > 0 ? listing.rating.toFixed(1) : "New"}
+              {listing.rating > 0 ? (
+                Array.from({ length: 5 }).map((_, i) => (
+                  <Star
+                    key={i}
+                    className={`w-4 h-4 ${
+                      i < Math.round(listing.rating) ? "fill-rating text-rating" : "text-gray-300"
+                    }`}
+                  />
+                ))
+              ) : (
+                <span>New</span>
+              )}
+              {listing.rating > 0 && <span className="ml-1">{listing.rating.toFixed(1)}</span>}
             </span>
-            <span>·</span>
-            <span className="underline font-medium">{listing.review_count} reviews</span>
             {listing.host.superhost && (
               <>
                 <span>·</span>
@@ -299,10 +308,19 @@ export default function ListingDetailPage() {
           <div>
             <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
               <div className="flex items-center gap-2 text-xl font-bold text-ink">
-                <Star className="w-5 h-5 fill-rating text-rating" />
-                <span>{listing.rating > 0 ? listing.rating.toFixed(1) : "New"}</span>
-                <span>·</span>
-                <span>{listing.review_count} reviews</span>
+                {listing.rating > 0 ? (
+                  Array.from({ length: 5 }).map((_, i) => (
+                    <Star
+                      key={i}
+                      className={`w-5 h-5 ${
+                        i < Math.round(listing.rating) ? "fill-rating text-rating" : "text-gray-300"
+                      }`}
+                    />
+                  ))
+                ) : (
+                  <span>New</span>
+                )}
+                {listing.rating > 0 && <span>{listing.rating.toFixed(1)}</span>}
               </div>
 
               {user ? (
@@ -403,29 +421,6 @@ export default function ListingDetailPage() {
               </div>
             )}
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {listing.reviews.map((rev) => (
-                <div key={rev.id} className="p-4 bg-surface rounded-card border border-gray-100 flex flex-col justify-between">
-                  <div>
-                    <div className="flex items-center gap-3 mb-2">
-                      <div className="w-9 h-9 rounded-full bg-ink text-white flex items-center justify-center text-xs font-semibold">
-                        {rev.author_name.charAt(0)}
-                      </div>
-                      <div>
-                        <p className="text-sm font-bold text-ink">{rev.author_name}</p>
-                        <div className="flex items-center gap-1">
-                          {Array.from({ length: Math.max(0, Math.min(5, rev.rating || 5)) }).map((_, i) => (
-                            <Star key={i} className="w-3 h-3 fill-rating text-rating" />
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                    {/* Render raw review text safely escaped in React */}
-                    <p className="text-xs text-ink leading-relaxed mt-2">{rev.text}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
           </div>
         </div>
 

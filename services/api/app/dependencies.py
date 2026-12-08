@@ -19,7 +19,7 @@ def get_current_user_optional(
     """Resolve acting user from either httpOnly cookie 'access_token' or Bearer header."""
     token = None
     # 1. Check httpOnly cookie
-    if "access_token" in request.cookies:
+    if request.cookies.get("access_token"):
         token = request.cookies.get("access_token")
     # 2. Check Bearer Authorization header
     elif auth and auth.credentials:

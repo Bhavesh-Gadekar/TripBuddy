@@ -24,7 +24,7 @@ class User(Base):
     name = Column(String(100), nullable=False)
     email = Column(String(255), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
-    verified_id_number = Column(String(100), nullable=False)
+    verified_id_number = Column(Text, nullable=False)
     # Host attributes if user acts as a host
     is_host = Column(Boolean, default=False, nullable=False)
     avatar = Column(String(500), nullable=True)

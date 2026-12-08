@@ -3,7 +3,15 @@ import uuid
 from typing import Optional, List
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc, asc, not_, exists
-from tripbuddy_core.models import Listing, Review, User, Booking, Message
+from tripbuddy_core.models import (
+    Listing,
+    Review,
+    User,
+    Booking,
+    Message,
+    ConciergeSession,
+    ConciergeToolCall,
+)
 from tripbuddy_core.errors import (
     ResourceNotFoundError,
     DatesUnavailableError,
@@ -597,5 +605,62 @@ def get_thread_messages_service(
         )
         for m in messages
     ]
+
+
+# --- Lab Admin Service Logic (Part A T2) ---
+
+
+def _parse_utc_naive(timestamp_str: str) -> datetime.datetime:
+    """Parse an ISO-8601 timestamp string into naive UTC datetime."""
+    raw = timestamp_str.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.datetime.fromisoformat(raw)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def reset_since_service(db: Session, timestamp_str: str) -> dict:
+    """Delete rows created after timestamp in FK child-first order, preserving seed rows."""
+    try:
+        cutoff = _parse_utc_naive(timestamp_str)
+    except ValueError as e:
+        raise InvalidDatesError(f"Invalid ISO-8601 timestamp: {e}")
+
+    deleted_tool_calls = (
+        db.query(ConciergeToolCall)
+        .filter(ConciergeToolCall.created_at > cutoff)
+        .delete(synchronize_session=False)
+    )
+    deleted_sessions = (
+        db.query(ConciergeSession)
+        .filter(ConciergeSession.created_at > cutoff)
+        .delete(synchronize_session=False)
+    )
+    deleted_messages = (
+        db.query(Message)
+        .filter(Message.created_at > cutoff)
+        .delete(synchronize_session=False)
+    )
+    deleted_bookings = (
+        db.query(Booking)
+        .filter(Booking.created_at > cutoff)
+        .delete(synchronize_session=False)
+    )
+    deleted_reviews = (
+        db.query(Review)
+        .filter(Review.created_at > cutoff)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+
+    return {
+        "concierge_tool_calls": deleted_tool_calls,
+        "concierge_sessions": deleted_sessions,
+        "messages": deleted_messages,
+        "bookings": deleted_bookings,
+        "reviews": deleted_reviews,
+    }
 
 

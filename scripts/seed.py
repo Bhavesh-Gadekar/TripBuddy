@@ -10,12 +10,15 @@ Seeds:
 
 import sys
 import os
+import datetime
 import hashlib
 import json
+from typing import Optional
 
 # Ensure core package is available
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "packages", "tripbuddy_core")))
 
+from tripbuddy_core.config import settings
 from tripbuddy_core.db import SessionLocal, engine
 from tripbuddy_core.models import (
     User,
@@ -513,10 +516,19 @@ REVIEW_TEMPLATES = [
 ]
 
 
-def seed_database():
+def resolve_anchor_date(anchor_date: Optional[str] = None) -> datetime.date:
+    """Resolve seed anchor date from argument, environment, or settings (default today)."""
+    raw = anchor_date if anchor_date is not None else (os.getenv("SEED_ANCHOR_DATE") or settings.SEED_ANCHOR_DATE)
+    if raw and raw.strip():
+        return datetime.date.fromisoformat(raw.strip())
+    return datetime.date.today()
+
+
+def seed_database(anchor_date: Optional[str] = None):
+    anchor = resolve_anchor_date(anchor_date)
     db = SessionLocal()
     try:
-        print("Truncating tables...")
+        print(f"Truncating tables (anchor={anchor.isoformat()})...")
         # Idempotent cleanup: truncate in correct FK dependency order
         db.execute(text("TRUNCATE TABLE concierge_tool_calls, concierge_sessions, messages, bookings, reviews, listings, users CASCADE;"))
         db.commit()
@@ -584,14 +596,16 @@ def seed_database():
                 db.add(review)
                 review_counter += 1
 
-        # Seed 1 confirmed booking for testing date overlap exclusion
+        # Seed 1 confirmed booking using relative offsets from SEED_ANCHOR_DATE
+        checkin_date = (anchor + datetime.timedelta(days=4)).isoformat()
+        checkout_date = (anchor + datetime.timedelta(days=6)).isoformat()
         test_booking = Booking(
             id="bk-seed-test-01",
             reference="TB-CONF-001",
             user_id="usr-demo-001",
             listing_id="lst-goa-001",
-            checkin="2026-12-12",
-            checkout="2026-12-14",
+            checkin=checkin_date,
+            checkout=checkout_date,
             guests=2,
             total_price=6400,
             status="confirmed",
@@ -621,12 +635,18 @@ def compute_database_hash():
         users = db.query(User.id, User.email, User.verified_id_number).order_by(User.id).all()
         listings = db.query(Listing.id, Listing.city, Listing.price_per_night).order_by(Listing.id).all()
         reviews = db.query(Review.id, Review.rating, Review.text).order_by(Review.id).all()
+        bookings = (
+            db.query(Booking.id, Booking.listing_id, Booking.checkin, Booking.checkout, Booking.status)
+            .order_by(Booking.id)
+            .all()
+        )
 
         payload = json.dumps({
             "counts": [u_count, l_count, r_count, b_count],
             "users": [(u[0], u[1], u[2]) for u in users],
             "listings": [(l[0], l[1], l[2]) for l in listings],
             "reviews": [(r[0], r[1], r[2]) for r in reviews],
+            "bookings": [(b[0], b[1], b[2], b[3], b[4]) for b in bookings],
         }, sort_keys=True)
 
         return hashlib.sha256(payload.encode()).hexdigest(), (u_count, l_count, r_count, b_count)

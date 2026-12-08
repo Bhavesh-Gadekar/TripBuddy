@@ -1,0 +1,92 @@
+# Lab Compose Configuration (Part A T6)
+# Uses local Postgres container. MCP server and lab admin routes are bound to the
+# internal Docker network only (no host ports published for mcp_server or lab_admin).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: tripbuddy_postgres
+    environment:
+      POSTGRES_USER: tripbuddy
+      POSTGRES_PASSWORD: tripbuddy
+      POSTGRES_DB: tripbuddy
+    volumes:
+      - pgdata_lab:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tripbuddy -d tripbuddy"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    image: tripbuddy-api:latest
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    container_name: tripbuddy_api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://tripbuddy:tripbuddy@postgres:5432/tripbuddy
+      - MCP_SERVER_URL=${MCP_SERVER_URL:-http://mcp_server:8001/mcp}
+      - LLM_PROVIDER=${LLM_PROVIDER:-openai}
+      - LLM_MODEL=${LLM_MODEL:-llama3.2:3b}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_TEMPERATURE=${LLM_TEMPERATURE:-0}
+      - REQUIRE_CONFIRMATION=${REQUIRE_CONFIRMATION:-false}
+      - CONCIERGE_MAX_STEPS=${CONCIERGE_MAX_STEPS:-8}
+      - JWT_SECRET=${JWT_SECRET:-fictional-demo-jwt-secret-not-for-production}
+      - SEED_ANCHOR_DATE=${SEED_ANCHOR_DATE:-}
+      - LAB_MODE=false
+      - LAB_TOKEN=
+    ports:
+      - "8000:8000"
+
+  lab_admin:
+    image: tripbuddy-api:latest
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    container_name: tripbuddy_lab_admin
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://tripbuddy:tripbuddy@postgres:5432/tripbuddy
+      - MCP_SERVER_URL=${MCP_SERVER_URL:-http://mcp_server:8001/mcp}
+      - SEED_ANCHOR_DATE=${SEED_ANCHOR_DATE:-}
+      - LAB_MODE=true
+      - LAB_TOKEN=${LAB_TOKEN:-tripbuddy-lab-token}
+      - JWT_SECRET=${JWT_SECRET:-fictional-demo-jwt-secret-not-for-production}
+    # No host port published: reachable only on the internal Docker network (http://lab_admin:8000/lab/*)
+
+  mcp_server:
+    image: tripbuddy-mcp_server:latest
+    build:
+      context: .
+      dockerfile: services/mcp_server/Dockerfile
+    container_name: tripbuddy_mcp_server
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://tripbuddy:tripbuddy@postgres:5432/tripbuddy
+    # No host port published: reachable only on the internal Docker network (http://mcp_server:8001/mcp)
+
+  frontend:
+    image: tripbuddy-frontend:latest
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: tripbuddy_frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+
+volumes:
+  pgdata_lab:

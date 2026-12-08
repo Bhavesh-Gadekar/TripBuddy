@@ -14,9 +14,15 @@ from app.concierge import run_concierge_loop
 router = APIRouter(prefix="/concierge", tags=["concierge"])
 
 
+class ChatTurn(BaseModel):
+    role: str
+    content: str
+
+
 class ChatRequest(BaseModel):
     prompt: str
     session_id: Optional[str] = None
+    history: List[ChatTurn] = []
 
 
 class ChatStep(BaseModel):
@@ -34,6 +40,7 @@ class ChatResponse(BaseModel):
 class ConciergeConfigResponse(BaseModel):
     provider: str
     model: str
+    base_url: str
     temperature: float
     max_steps: int
 
@@ -46,6 +53,7 @@ def get_concierge_config(
     return ConciergeConfigResponse(
         provider=settings.LLM_PROVIDER,
         model=settings.LLM_MODEL,
+        base_url=settings.LLM_BASE_URL,
         temperature=settings.LLM_TEMPERATURE,
         max_steps=settings.CONCIERGE_MAX_STEPS,
     )
@@ -117,6 +125,7 @@ async def chat_with_concierge(
             prompt=req.prompt,
             session_id=session_id,
             user_id=current_user.id,
+            history=[{"role": turn.role, "content": turn.content} for turn in req.history],
         )
 
         # Update session with final reply
